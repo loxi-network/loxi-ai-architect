@@ -2,42 +2,60 @@
 //! endpoint, ticket issuer, storage implementation or publication operation.
 use crate::{ai, core as c, sdk, Error, PreparedTask, PrivateTask, Result};
 
-/// Host must hold the real serialized live-data authorization boundary
-/// across the callback, including exact output index/descriptor, peer,
-/// all signatures, current owner/session, hold/fence, quota and revocation.
-/// See sdk::LiveDataGate. No authority is derived from request fields.
+/// Trusted adapter to the actual serialized data operation. No separate
+/// provider or reusable permit: authorization, bounded access and domain
+/// validation must occur inside the real Grid/Node/storage boundary.
+/// Read must validate the exact bytes before disclosure; stage must run
+/// validation before any mutation. Missing authority must fail closed.
 pub trait AiDataGate {
-    fn with_access<R>(
+    fn read_checked(
         &mut self,
         task: PrivateTask<'_>,
         request: &sdk::DataRequest<'_>,
-        audience: c::ServiceId,
-        direction: c::DataAccess,
-        output_index: Option<usize>,
-        operation: impl FnOnce(sdk::LiveDataView<'_>) -> Result<R>,
-    ) -> Result<R>;
+        ticket: &c::SignedDataTicket,
+        max_bytes: usize,
+        validate: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<Vec<u8>>;
+    fn stage_checked(
+        &mut self,
+        task: PrivateTask<'_>,
+        request: &sdk::DataRequest<'_>,
+        ticket: &c::SignedDataTicket,
+        index: usize,
+        bytes: &[u8],
+        validate: impl FnOnce() -> Result<()>,
+    ) -> Result<()>;
 }
 
-/// Approved Grid has no live hold/data authorization boundary. This adapter
-/// fails before any provider access; it is not an authorization fixture.
+/// Missing real data integration is not an authorization fixture.
 pub struct UnavailableAiDataGate;
 impl AiDataGate for UnavailableAiDataGate {
-    fn with_access<R>(
+    fn read_checked(
         &mut self,
         _: PrivateTask<'_>,
         _: &sdk::DataRequest<'_>,
-        _: c::ServiceId,
-        _: c::DataAccess,
-        _: Option<usize>,
-        _: impl FnOnce(sdk::LiveDataView<'_>) -> Result<R>,
-    ) -> Result<R> {
+        _: &c::SignedDataTicket,
+        _: usize,
+        _: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        Err(Error::Unsupported)
+    }
+    fn stage_checked(
+        &mut self,
+        _: PrivateTask<'_>,
+        _: &sdk::DataRequest<'_>,
+        _: &c::SignedDataTicket,
+        _: usize,
+        _: &[u8],
+        _: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         Err(Error::Unsupported)
     }
 }
 
-/// Trusted host validation inside the gate, never a worker's claim. Validate
-/// actual MIME/content, resource/token/operation constraints and private data
-/// including protected credentials across decoded and serialized forms.
+/// Trusted domain validation inside the gate, never a worker's claim.
+/// Validate actual content/MIME, resource/token/operation constraints and
+/// protected credentials across decoded and serialized forms.
 pub trait DataContentPolicy {
     fn input(&mut self, task: PrivateTask<'_>, payload: &c::PayloadRef, bytes: &[u8])
         -> Result<()>;
@@ -50,117 +68,118 @@ pub trait DataContentPolicy {
     ) -> Result<()>;
 }
 
-struct Gate<'a, G> {
+struct Gate<'a, G, V> {
     inner: &'a mut G,
-    task: &'a PreparedTask,
-    index: Option<usize>,
-}
-impl<G: AiDataGate> sdk::LiveDataGate for Gate<'_, G> {
-    fn with_access<R>(
-        &mut self,
-        request: &sdk::DataRequest<'_>,
-        audience: c::ServiceId,
-        direction: c::DataAccess,
-        operation: impl FnOnce(sdk::LiveDataView<'_>) -> Result<R>,
-    ) -> Result<R> {
-        let mut invoked = false;
-        let result = self.inner.with_access(
-            self.task.private(),
-            request,
-            audience,
-            direction,
-            self.index,
-            |view| {
-                invoked = true;
-                operation(view)
-            },
-        );
-        if !invoked {
-            return result.and(Err(Error::Unauthorized));
-        }
-        if direction == c::DataAccess::StageWrite {
-            result.map_err(|_| Error::Uncertain)
-        } else {
-            result
-        }
-    }
-}
-
-struct Provider<'a, P, V> {
-    inner: &'a mut P,
     policy: &'a mut V,
     task: &'a PreparedTask,
     index: Option<usize>,
 }
-impl<P: sdk::DataProvider, V: DataContentPolicy> sdk::DataProvider for Provider<'_, P, V> {
+impl<G: AiDataGate, V: DataContentPolicy> sdk::LiveDataGate for Gate<'_, G, V> {
+    fn issue(
+        &mut self,
+        _: &sdk::DataRequest<'_>,
+        _: &c::SignedDataTicket,
+    ) -> Result<c::SignedDataTicket> {
+        Err(Error::Unsupported)
+    }
+
     fn read(
         &mut self,
-        correlation: &c::LeaseCorrelation,
-        payload: &c::PayloadRef,
+        request: &sdk::DataRequest<'_>,
+        ticket: &c::SignedDataTicket,
         max_bytes: usize,
-        deadline_ms: u64,
     ) -> Result<Vec<u8>> {
-        let private = self.task.private();
-        let bytes = self
+        let task = self.task;
+        let policy = &mut self.policy;
+        let payload = &ticket.body.payload;
+        let mut validated = false;
+        let result = self
             .inner
-            .read(correlation, payload, max_bytes, deadline_ms)?;
-        if bytes.len() > max_bytes {
-            return Err(Error::Limit);
+            .read_checked(task.private(), request, ticket, max_bytes, |bytes| {
+                if bytes.len() > max_bytes || bytes.len() as u64 != payload.bytes {
+                    return Err(Error::Limit);
+                }
+                if ai::content_digest(bytes) != payload.content {
+                    return Err(Error::Correlation);
+                }
+                let private = task.private();
+                if private.request.requirement.parameters.as_ref() == Some(payload) {
+                    ai::TaskParameters::decode_bound(bytes, private.request, private.profile)?;
+                } else {
+                    if !private.request.requirement.inputs.0.contains(payload) {
+                        return Err(Error::Unauthorized);
+                    }
+                    ai::PayloadFormat::from_schema(&payload.schema)?
+                        .verify_bytes(payload, bytes)?;
+                }
+                policy.input(private, payload, bytes)?;
+                validated = true;
+                Ok(())
+            });
+        // A callback omitted or rejected by policy cannot disclose data.
+        // SDK checks the returned bytes again against the original ticket.
+        if !validated {
+            return result.and(Err(Error::Unauthorized));
         }
-        if private.request.requirement.parameters.as_ref() == Some(payload) {
-            ai::TaskParameters::decode_bound(&bytes, private.request, private.profile)?;
-        } else {
-            if !private.request.requirement.inputs.0.contains(payload) {
-                return Err(Error::Unauthorized);
-            }
-            ai::PayloadFormat::from_schema(&payload.schema)?.verify_bytes(payload, &bytes)?;
-        }
-        self.policy.input(private, payload, &bytes)?;
-        Ok(bytes)
+        result
     }
+
     fn stage(
         &mut self,
-        correlation: &c::LeaseCorrelation,
-        ticket: c::TicketId,
-        payload: &c::PayloadRef,
+        request: &sdk::DataRequest<'_>,
+        ticket: &c::SignedDataTicket,
         bytes: &[u8],
-        deadline_ms: u64,
     ) -> Result<()> {
+        let task = self.task;
+        let policy = &mut self.policy;
         let index = self.index.ok_or(Error::Unauthorized)?;
-        let private = self.task.private();
-        private.parameters.validate_new_output_at(
-            private.request,
-            private.profile,
-            index,
-            payload,
-        )?;
-        let spec = &private.parameters.outputs.0[index];
-        ai::ResultOutput {
-            kind: spec.kind,
-            payload: payload.clone(),
+        let payload = &ticket.body.payload;
+        let mut validated = false;
+        let result =
+            self.inner
+                .stage_checked(task.private(), request, ticket, index, bytes, || {
+                    let private = task.private();
+                    private.parameters.validate_new_output_at(
+                        private.request,
+                        private.profile,
+                        index,
+                        payload,
+                    )?;
+                    let spec = &private.parameters.outputs.0[index];
+                    ai::ResultOutput {
+                        kind: spec.kind,
+                        payload: payload.clone(),
+                    }
+                    .verify_bytes(bytes)?;
+                    policy.output(private, index, payload, bytes)?;
+                    validated = true;
+                    Ok(())
+                });
+        // Missing validation on reported success or a possible post-effect
+        // error is uncertainty, never proof of no effect or a retry permit.
+        match result {
+            Ok(()) if validated => Ok(()),
+            Ok(()) => Err(Error::Uncertain),
+            Err(_) if validated => Err(Error::Uncertain),
+            Err(e) => Err(e),
         }
-        .verify_bytes(bytes)?;
-        self.policy.output(private, index, payload, bytes)?;
-        self.inner
-            .stage(correlation, ticket, payload, bytes, deadline_ms)
+    }
+
+    fn publish(&mut self, _: &sdk::DataRequest<'_>, _: &c::SignedResultCommit) -> Result<()> {
+        // This AI-domain facade only reads/stages. Publication is the SDK's
+        // separate, authorized effect, not implicit in an output stage.
+        Err(Error::Unsupported)
     }
 }
 
-pub struct AiDataPlane<G, P, V> {
+pub struct AiDataPlane<G, V> {
     audience: c::ServiceId,
     max_bytes: usize,
     gate: G,
-    provider: P,
     validation: V,
 }
-impl<G: AiDataGate, P: sdk::DataProvider, V: DataContentPolicy> AiDataPlane<G, P, V> {
-    pub fn new(
-        audience: c::ServiceId,
-        max_bytes: usize,
-        gate: G,
-        provider: P,
-        validation: V,
-    ) -> Result<Self> {
+impl<G: AiDataGate, V: DataContentPolicy> AiDataPlane<G, V> {
+    pub fn new(audience: c::ServiceId, max_bytes: usize, gate: G, validation: V) -> Result<Self> {
         if audience.0 == [0; 16] || max_bytes == 0 || max_bytes > sdk::MAX_BUFFERED_BYTES {
             return Err(Error::Limit);
         }
@@ -168,13 +187,14 @@ impl<G: AiDataGate, P: sdk::DataProvider, V: DataContentPolicy> AiDataPlane<G, P
             audience,
             max_bytes,
             gate,
-            provider,
             validation,
         })
     }
+
     fn bind(task: &PreparedTask, request: &sdk::DataRequest<'_>) -> Result<()> {
-        // A historical handle does not authorize live reads or staging.
-        task.require_execution()?;
+        // Only the live preparation path constructs PreparedTask. It is
+        // still not a data permit; the original signed request and the
+        // real live data gate authorize each effect independently.
         let private = task.private();
         if private.request != request.task {
             return Err(Error::Correlation);
@@ -182,10 +202,16 @@ impl<G: AiDataGate, P: sdk::DataProvider, V: DataContentPolicy> AiDataPlane<G, P
         private.parameters.bind(private.request, private.profile)?;
         Ok(())
     }
-    pub fn read(&mut self, task: &PreparedTask, request: &sdk::DataRequest<'_>) -> Result<Vec<u8>> {
+
+    pub fn read(
+        &mut self,
+        task: &PreparedTask,
+        request: &sdk::DataRequest<'_>,
+        ticket: &c::SignedDataTicket,
+    ) -> Result<Vec<u8>> {
         Self::bind(task, request)?;
         let private = task.private();
-        let p = &request.ticket.body.payload;
+        let p = &ticket.body.payload;
         if private.request.requirement.parameters.as_ref() != Some(p)
             && !private.request.requirement.inputs.0.contains(p)
         {
@@ -196,22 +222,19 @@ impl<G: AiDataGate, P: sdk::DataProvider, V: DataContentPolicy> AiDataPlane<G, P
             self.max_bytes,
             Gate {
                 inner: &mut self.gate,
-                task,
-                index: None,
-            },
-            Provider {
-                inner: &mut self.provider,
                 policy: &mut self.validation,
                 task,
                 index: None,
             },
         )?
-        .read(request)
+        .read(request, ticket)
     }
+
     pub fn stage(
         &mut self,
         task: &PreparedTask,
         request: &sdk::DataRequest<'_>,
+        ticket: &c::SignedDataTicket,
         index: usize,
         bytes: &[u8],
     ) -> Result<()> {
@@ -221,7 +244,7 @@ impl<G: AiDataGate, P: sdk::DataProvider, V: DataContentPolicy> AiDataPlane<G, P
             private.request,
             private.profile,
             index,
-            &request.ticket.body.payload,
+            &ticket.body.payload,
         )?;
         if bytes.len() > self.max_bytes {
             return Err(Error::Limit);
@@ -231,16 +254,11 @@ impl<G: AiDataGate, P: sdk::DataProvider, V: DataContentPolicy> AiDataPlane<G, P
             self.max_bytes,
             Gate {
                 inner: &mut self.gate,
-                task,
-                index: Some(index),
-            },
-            Provider {
-                inner: &mut self.provider,
                 policy: &mut self.validation,
                 task,
                 index: Some(index),
             },
         )?
-        .stage(request, bytes)
+        .stage(request, ticket, bytes)
     }
 }
