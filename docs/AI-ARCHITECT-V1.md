@@ -1,5 +1,7 @@
 # AI Architect V1 — LOXI-36, subfase 2
 
+> **Evidencia histórica LOXI-36.** El contenido siguiente documenta la implementación anterior, no la API vigente del candidato LOXI-43. Sus pines, comandos, autoridad y pruebas históricas se conservan como evidencia; no ejecutar sus recetas ni activar su contrato anterior. Para el toolchain actual usar el README y `contracts/docs/AI-CONTRACTS-V1.md`. La documentación funcional y las pruebas de integración del candidato LOXI-43 deben completarse antes del gate de revisión y merge.
+
 ## Alcance y ownership
 
 Biblioteca nativa Rust 1.88, `loxi-ai-architect` 1.0.0. Base

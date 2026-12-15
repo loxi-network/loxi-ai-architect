@@ -3,85 +3,140 @@ use crate::{
     catalogue::{access, checked_registry, Access, Catalogue, CatalogueHost, ViewFence},
     core as c, sdk, Error, Result,
 };
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
-const MAX_UNCERTAIN_KEYS: usize = 4096;
-
-/// All fields chosen explicitly by Principal/consumer; never a model selector
-/// or an implicit fallback. Parameters bytes must match the exact Core ref.
-pub struct Choice {
-    pub request: c::RequestId,
-    pub requirement: c::Requirement,
-    pub parameters: Vec<u8>,
+/// Private exact domain preimages, obtained only from the authenticated
+/// registry and existing durable request/prepare record.
+#[derive(Clone)]
+struct Binding {
+    task: c::TaskRequest,
+    profile: ai::RegisteredProfile,
+    parameters: ai::TaskParameters,
+    original_session: c::Digest,
+}
+impl Binding {
+    fn private(&self) -> PrivateTask<'_> {
+        PrivateTask {
+            request: &self.task,
+            profile: &self.profile,
+            parameters: &self.parameters,
+        }
+    }
+    fn from_history(history: &sdk::RequestHistory, preimages: PrivatePreimages) -> Result<Self> {
+        let registered = &history
+            .registration
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .registered;
+        if registered.profile != preimages.profile.profile
+            || registered.manifest != preimages.profile.manifest
+            || registered.key.profile != history.task.requirement.profile
+            || registered.key.operation != history.task.requirement.operation
+            || history.original_session.0 == [0; 32]
+        {
+            return Err(Error::Correlation);
+        }
+        let parameters = ai::TaskParameters::decode_bound(
+            &preimages.parameters,
+            &history.task,
+            &preimages.profile,
+        )?;
+        Ok(Self {
+            task: history.task.clone(),
+            profile: preimages.profile,
+            parameters,
+            original_session: history.original_session,
+        })
+    }
 }
 
-/// Private, immutable task binding. No Debug or serialization of owner, raw
-/// artifact or context. The host may retain Core request privately for recovery.
-/// A restored binding is permanently historical: only owner-bound status,
-/// cancel, settlement and result reads, never a fresh execution or live data.
+/// Live preparation from the one generic consumer session. No public
+/// constructor or restoration of the handle; it is not a start/data permit.
 pub struct PreparedTask {
-    task: c::TaskRequest,
-    profile: ai::ProfileDescriptor,
-    parameters: ai::TaskParameters,
-    history_only: bool,
+    binding: Binding,
+    handle: sdk::Handle,
 }
 impl PreparedTask {
     pub fn request_id(&self) -> c::RequestId {
-        self.task.key.request
+        self.binding.task.key.request
     }
     pub fn profile_ref(&self) -> &c::ProfileRef {
-        &self.task.requirement.profile
+        &self.binding.task.requirement.profile
     }
     pub fn semantic_digest(&self) -> Result<c::Digest> {
-        Ok(self.task.semantic_digest()?)
+        Ok(self.binding.task.semantic_digest()?)
+    }
+    /// Privileged programmatic caller only; not a Principal/UI projection.
+    /// Store this exact original request, not the ephemeral handle.
+    pub fn original_request(&self) -> &c::TaskRequest {
+        &self.binding.task
+    }
+    pub(crate) fn private(&self) -> PrivateTask<'_> {
+        self.binding.private()
     }
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskEffect<'a> {
     Discover,
     Entry,
-    Propose,
-    ConsumeExisting,
+    Propose(&'a c::Offer),
     Admit(&'a c::SignedAdmission),
+    Confirm,
     Dispatch,
     Status,
     Cancel,
-    Settlement,
+    Result,
 }
 impl TaskEffect<'_> {
     fn mutates(self) -> bool {
         matches!(
             self,
-            Self::ConsumeExisting | Self::Admit(_) | Self::Dispatch | Self::Cancel
+            Self::Admit(_) | Self::Confirm | Self::Dispatch | Self::Cancel
         )
     }
     fn execution(self) -> bool {
-        !matches!(self, Self::Status | Self::Cancel | Self::Settlement)
+        !matches!(self, Self::Status | Self::Cancel | Self::Result)
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct PrivateTask<'a> {
     pub request: &'a c::TaskRequest,
-    pub profile: &'a ai::ProfileDescriptor,
+    pub profile: &'a ai::RegisteredProfile,
     pub parameters: &'a ai::TaskParameters,
 }
+pub struct PrivatePreimages {
+    pub profile: ai::RegisteredProfile,
+    pub parameters: Vec<u8>,
+}
 
-/// Trusted host only. No permissive default. Source/crypto/clock/consent,
-/// artifact authenticity, private storage and runtime adapter capability
-/// remain host responsibilities; a successful structural check is not auth.
-pub trait AiHost: CatalogueHost {
+/// Trusted AI specialization of the existing generic consumer host.
+/// ConsumerAuthority::prepare_data_once must authenticate the exact AI codec,
+/// private bytes, refs and policy before materialization; remember_prepared
+/// persists the original preimages in the same request record. No new ledger.
+pub trait AiHost: CatalogueHost + sdk::ConsumerAuthority {
     fn descriptor(
         &mut self,
         credential: &Self::Credential,
         identity: &sdk::OwnerIdentity,
         profile: &c::ProfileRef,
-    ) -> Result<ai::ProfileDescriptor>;
+    ) -> Result<ai::RegisteredProfile>;
 
-    /// Read-only preflight: exact registered/verified artifact, actual adapter
-    /// support, FreeOnly eligibility (NOT price:null), owned refs, exact bytes,
-    /// token/MIME/operation constraints, resource minima, quotas and guards
-    /// against protected credentials in decoded and serialized private data.
-    /// No reservation, staging, grant or provider dispatch.
+    /// Exact private bytes from the authenticated prepare intent (Prepare)
+    /// or original historical record (Result). Never reconstruct from a new
+    /// catalogue. No read/execute permission from possession of history alone.
+    /// Bound reads before allocation; authenticate current scope independently.
+    fn private_preimages(
+        &mut self,
+        credential: &Self::Credential,
+        history: &sdk::RequestHistory,
+        purpose: sdk::ConsumerPurpose,
+    ) -> Result<PrivatePreimages>;
+
+    /// Read-only AI preflight: actual registered/verified artifact, adapter
+    /// support, FreeOnly eligibility, owned refs, content, quotas and private
+    /// data policy. No reservation, grant, staging or provider dispatch.
     fn preflight(
         &mut self,
         credential: &Self::Credential,
@@ -89,133 +144,246 @@ pub trait AiHost: CatalogueHost {
         task: PrivateTask<'_>,
     ) -> Result<()>;
 
-    /// Mandatory serialized live gate around EACH SDK transport call. Recheck
-    /// current owner/session/consent, exact task, scopes, revocation, refs and
-    /// private data policy; for admission check exact proposed physical offer,
-    /// for dispatch check actual current hold/free eligibility and current
-    /// adapter/data support. Bind to authenticated Grid channel and enforce
-    /// time at effect boundary. History status/cancel/settlement need current
-    /// owner authorization but not currently eligible profile.
-    /// For a new proposal the host must resolve any prior uncertain outbound
-    /// attempt for the same Core key using positive authoritative evidence;
-    /// absent journal alone is not proof of no admission. Keep durable intent
-    /// continuity across restart in the host, not a second task journal here.
-    /// Never invoke operation if missing source; never retry. Post-effect
-    /// errors must be Uncertain. The closure is not a reusable permit.
+    /// Real serialized gate for EACH authenticated Grid call. Verify exact
+    /// purpose/current authority, original request and grant, selected offer,
+    /// physical eligibility and live policy at the effect boundary. Live
+    /// execution gets exact private preimages; history does not require them
+    /// or current profile eligibility. Status/Result require original logical
+    /// session; explicit Cancel has its own fresh authority. Revalidate
+    /// before/after, no retry, no reusable permit, uncertainty after possible
+    /// mutation. Durable submit/cancel attempt is the generic host record.
     fn with_task_access<R>(
         &mut self,
         credential: &Self::Credential,
         identity: &sdk::OwnerIdentity,
-        task: PrivateTask<'_>,
+        task: &c::TaskRequest,
+        private: Option<PrivateTask<'_>>,
         grant: &c::SignedOwnerGrant,
         effect: TaskEffect<'_>,
         operation: impl FnOnce() -> Result<R>,
     ) -> Result<R>;
-
-    /// Recover the immutable private binding from an authenticated owner-scoped
-    /// durable host store. No caller-supplied owner, profile or private bytes.
-    /// Return Unsupported if no such store exists. Must not read Grid by a
-    /// guessed identifier or fabricate a historical task.
-    fn restore_task(
-        &mut self,
-        credential: &Self::Credential,
-        identity: &sdk::OwnerIdentity,
-        request: c::RequestId,
-    ) -> Result<RestoredTask>;
-}
-pub struct RestoredTask {
-    pub request: c::TaskRequest,
-    pub profile: ai::ProfileDescriptor,
-    pub parameters: Vec<u8>,
 }
 
 struct Active<C> {
     credential: C,
     identity: sdk::OwnerIdentity,
-    scope: c::Digest,
-    execution: bool,
-    allow_new: bool,
-    task: PreparedTask,
+    purpose: sdk::ConsumerPurpose,
+    scope: Option<c::Digest>,
+    task: c::TaskRequest,
+    binding: Option<Binding>,
+    result_window: RefCell<Option<ResultWindow>>,
+}
+
+// Preserve the first authenticated Result access (including the SDK's
+// publication lookup) through the domain-specific child reads and disclosure.
+// Current authority binds this read; historical registration is checked
+// independently against the original request, not the current catalogue.
+#[derive(PartialEq, Eq)]
+struct ResultScope {
+    route: sdk::ConsumerRoute,
+    revision: u64,
+    generation: u64,
+    policy: c::Digest,
+    registry: c::Digest,
+    consent: c::Digest,
+}
+struct ResultWindow {
+    scope: ResultScope,
+    now: u64,
+    mono: u64,
+    end: u64,
+    mono_end: u64,
+}
+impl<C> Active<C> {
+    fn check_result_access(
+        &self,
+        route: &sdk::ConsumerRoute,
+        registry: &sdk::DomainRegistry,
+        identity: &sdk::OwnerIdentity,
+        access: &sdk::ConsumerAccess,
+    ) -> Result<()> {
+        if self.purpose != sdk::ConsumerPurpose::Result
+            || !same_identity(&self.identity, identity)
+            || identity.session.0 == [0; 32]
+            || identity.owner.authority != registry.policy.authority
+            || route.grid != registry.grid
+            || route.authority_epoch != registry.authority_epoch
+            || route.domain != registry.policy.domain
+            || access.registry_digest.0 == [0; 32]
+            || access.consent_digest.0 == [0; 32]
+        {
+            return Err(Error::Unauthorized);
+        }
+        let now = access.now_ms;
+        let mono = access.monotonic_ms;
+        if now == 0 || now < registry.now_ms {
+            return Err(Error::Stale);
+        }
+        // Same effective bounds as SDK ClockTracker. Revocation is evaluated
+        // at the access sample, not the earlier registry callback's clock.
+        let end = access
+            .expires_ms
+            .min(identity.expires_ms)
+            .min(self.identity.expires_ms)
+            .min(
+                registry
+                    .revocation
+                    .deadline(registry.confirmed_through_ms, now)?,
+            )
+            .min(now.checked_add(c::MAX_TTL_MS).ok_or(Error::Limit)?);
+        let scope = ResultScope {
+            route: route.clone(),
+            revision: registry.registry_revision,
+            generation: registry.policy.generation,
+            policy: c::digest(&registry.policy)?,
+            registry: access.registry_digest,
+            consent: access.consent_digest,
+        };
+        let mut slot = self.result_window.borrow_mut();
+        if let Some(window) = slot.as_mut() {
+            if window.scope != scope {
+                return Err(Error::Unauthorized);
+            }
+            if now < window.now || mono < window.mono {
+                return Err(Error::Stale);
+            }
+            let end = end.min(window.end);
+            let duration = end
+                .checked_sub(now)
+                .filter(|d| *d > 0)
+                .ok_or(Error::Stale)?;
+            // A shorter authority deadline tightens the original monotonic
+            // anchor. A refreshed scope or a slower UTC clock cannot extend it.
+            let mono_end = window
+                .mono_end
+                .checked_sub(window.end - end)
+                .ok_or(Error::Stale)?
+                .min(mono.checked_add(duration).ok_or(Error::Limit)?);
+            if mono >= mono_end {
+                return Err(Error::Stale);
+            }
+            window.now = now;
+            window.mono = mono;
+            window.end = end;
+            window.mono_end = mono_end;
+        } else {
+            let duration = end
+                .checked_sub(now)
+                .filter(|d| *d > 0)
+                .ok_or(Error::Stale)?;
+            *slot = Some(ResultWindow {
+                scope,
+                now,
+                mono,
+                end,
+                mono_end: mono.checked_add(duration).ok_or(Error::Limit)?,
+            });
+        }
+        Ok(())
+    }
 }
 type Shared<H> = Rc<RefCell<H>>;
 type Calls<C> = Rc<RefCell<Option<Active<C>>>>;
+type PreparedSlot = Rc<RefCell<Option<Binding>>>;
 struct Clear<C>(Calls<C>);
 impl<C> Drop for Clear<C> {
     fn drop(&mut self) {
         self.0.borrow_mut().take();
     }
 }
-impl<C> Active<C> {
-    fn private(&self) -> PrivateTask<'_> {
-        PrivateTask {
-            request: &self.task.task,
-            profile: &self.task.profile,
-            parameters: &self.task.parameters,
-        }
-    }
+
+fn same_identity(a: &sdk::OwnerIdentity, b: &sdk::OwnerIdentity) -> bool {
+    a.owner == b.owner && a.session == b.session
 }
-impl PreparedTask {
-    pub(crate) fn require_execution(&self) -> Result<()> {
-        if self.history_only {
-            return Err(Error::Unauthorized);
-        }
-        Ok(())
+fn check_live<H: AiHost>(
+    host: &mut H,
+    credential: &H::Credential,
+    a: &Access,
+    binding: &Binding,
+) -> Result<()> {
+    let task = &binding.task;
+    if task.key.owner != a.identity.owner
+        || binding.original_session != a.identity.session
+        || !a.permits(&task.requirement.profile)
+        || !a
+            .registry
+            .profiles
+            .iter()
+            .any(|p| p.profile == binding.profile.profile && p.manifest == binding.profile.manifest)
+    {
+        return Err(Error::Unauthorized);
     }
-    pub(crate) fn private(&self) -> PrivateTask<'_> {
-        PrivateTask {
-            request: &self.task,
-            profile: &self.profile,
-            parameters: &self.parameters,
-        }
-    }
-    fn duplicate(&self) -> Self {
-        Self {
-            task: self.task.clone(),
-            profile: self.profile.clone(),
-            parameters: self.parameters.clone(),
-            history_only: self.history_only,
-        }
-    }
+    a.registry.policy.permits_task(
+        task,
+        &binding.profile.identity()?,
+        &binding.profile.manifest,
+    )?;
+    task.requirement.start_window.live(a.registry.now_ms, 0)?;
+    binding.parameters.bind(task, &binding.profile)?;
+    host.preflight(credential, &a.identity, binding.private())
 }
+fn check_registered(
+    profile: &ai::RegisteredProfile,
+    operation: &sdk::RegisteredOperation,
+) -> Result<()> {
+    profile.validate()?;
+    if profile.profile != operation.profile
+        || profile.manifest != operation.manifest
+        || profile.reference()? != operation.key.profile
+    {
+        return Err(Error::Correlation);
+    }
+    Ok(())
+}
+fn authenticated<H: AiHost>(
+    host: &mut H,
+    credential: &H::Credential,
+    fence: &RefCell<ViewFence>,
+) -> Result<(sdk::DomainRegistry, sdk::OwnerIdentity)> {
+    let registry = checked_registry(host, fence)?;
+    let identity = host.authenticate(credential)?;
+    identity.owner.validate()?;
+    if identity.owner.authority != registry.policy.authority
+        || identity.session.0 == [0; 32]
+        || identity.expires_ms <= registry.now_ms
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok((registry, identity))
+}
+
 struct Authority<H: AiHost> {
     host: Shared<H>,
     active: Calls<H::Credential>,
     fence: Rc<RefCell<ViewFence>>,
+    prepared: PreparedSlot,
 }
 impl<H: AiHost> Authority<H> {
     fn check(&self, task: &c::TaskRequest, identity: Option<&sdk::OwnerIdentity>) -> Result<()> {
         let active = self.active.borrow();
         let call = active.as_ref().ok_or(Error::Unauthorized)?;
-        if call.task.task != *task
-            || identity.is_some_and(|i| {
-                i.owner != call.identity.owner || i.session != call.identity.session
-            })
-        {
+        if call.task != *task || identity.is_some_and(|i| !same_identity(i, &call.identity)) {
             return Err(Error::Unauthorized);
         }
         Ok(())
     }
     fn revalidate(&self, task: &c::TaskRequest) -> Result<()> {
+        self.check(task, None)?;
         let active = self.active.borrow();
         let call = active.as_ref().ok_or(Error::Unauthorized)?;
         let mut host = self.host.borrow_mut();
-        let a = access(&mut *host, &call.credential, &self.fence)?;
-        if a.identity.owner != call.identity.owner || a.identity.session != call.identity.session {
-            return Err(Error::Unauthorized);
-        }
-        if call.execution {
-            if !a.permits(&task.requirement.profile)
-                || a.scope.commitment != call.scope
-                || !a.registry.profiles.contains(&call.task.profile.identity()?)
+        if let Some(binding) = &call.binding {
+            let a = access(&mut *host, &call.credential, &self.fence)?;
+            if !same_identity(&a.identity, &call.identity) || Some(a.scope.commitment) != call.scope
             {
                 return Err(Error::Unauthorized);
             }
-            task.requirement.window.live(a.registry.now_ms, 0)?;
-            a.registry
-                .policy
-                .permits_task(task, &call.task.profile.identity()?)?;
-            call.task.parameters.bind(task, &call.task.profile)?;
-            host.preflight(&call.credential, &a.identity, call.private())?;
+            check_live(&mut *host, &call.credential, &a, binding)?;
+        } else {
+            let (_, identity) = authenticated(&mut *host, &call.credential, &self.fence)?;
+            if !same_identity(&identity, &call.identity) {
+                return Err(Error::Unauthorized);
+            }
         }
         Ok(())
     }
@@ -231,7 +399,7 @@ impl<H: AiHost> sdk::DomainAuthority for Authority<H> {
             .active
             .borrow()
             .as_ref()
-            .is_some_and(|a| id.owner != a.identity.owner || id.session != a.identity.session)
+            .is_some_and(|a| !same_identity(&id, &a.identity))
         {
             return Err(Error::Unauthorized);
         }
@@ -255,7 +423,6 @@ impl<H: AiHost> sdk::DomainAuthority for Authority<H> {
         task: &c::TaskRequest,
         grant: &c::SignedOwnerGrant,
     ) -> Result<c::CredentialContext> {
-        self.check(task, None)?;
         self.revalidate(task)?;
         self.host
             .borrow_mut()
@@ -266,13 +433,166 @@ impl<H: AiHost> sdk::DomainAuthority for Authority<H> {
         credential: &Self::Credential,
         task: &c::TaskRequest,
         grant: &c::SignedOwnerGrant,
+        selected_offer: &c::Offer,
         exact: &c::Admission,
     ) -> Result<c::SignedAdmission> {
-        self.check(task, None)?;
         self.revalidate(task)?;
         self.host
             .borrow_mut()
-            .sign_admission(credential, task, grant, exact)
+            .sign_admission(credential, task, grant, selected_offer, exact)
+    }
+}
+impl<H: AiHost> sdk::ConsumerAuthority for Authority<H> {
+    fn consumer_access(
+        &mut self,
+        credential: &Self::Credential,
+        route: &sdk::ConsumerRoute,
+        registry: &sdk::DomainRegistry,
+        identity: &sdk::OwnerIdentity,
+        purpose: sdk::ConsumerPurpose,
+    ) -> Result<sdk::ConsumerAccess> {
+        if self
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|a| a.purpose != purpose || !same_identity(&a.identity, identity))
+        {
+            return Err(Error::Unauthorized);
+        }
+        let access = self
+            .host
+            .borrow_mut()
+            .consumer_access(credential, route, registry, identity, purpose)?;
+        if let Some(call) = self.active.borrow().as_ref() {
+            if purpose == sdk::ConsumerPurpose::Result {
+                // Preserve ClockTracker's own fail-closed latch on regressive
+                // SDK samples. It sees the raw regression and rejects it;
+                // the domain window must not intercept that error first.
+                let regressed = access.now_ms < registry.now_ms
+                    || call
+                        .result_window
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|w| access.now_ms < w.now || access.monotonic_ms < w.mono);
+                if !regressed {
+                    call.check_result_access(route, registry, identity, &access)?;
+                }
+            }
+        }
+        Ok(access)
+    }
+    fn registered_operations(
+        &mut self,
+        credential: &Self::Credential,
+        route: &sdk::ConsumerRoute,
+        registry: &sdk::DomainRegistry,
+        filter: &sdk::OperationFilter,
+    ) -> Result<Vec<sdk::RegisteredOperation>> {
+        let mut host = self.host.borrow_mut();
+        let identity = host.authenticate(credential)?;
+        let rows = host.registered_operations(credential, route, registry, filter)?;
+        if rows.len() > sdk::MAX_PROFILES {
+            return Err(Error::Limit);
+        }
+        // Reject inconsistent rows, rather than silently filter or invent a
+        // registered operation from an unresolved model declaration.
+        for row in &rows {
+            let profile = host.descriptor(credential, &identity, &row.key.profile)?;
+            check_registered(&profile, row)?;
+        }
+        Ok(rows)
+    }
+    fn prepare_data_once(
+        &mut self,
+        credential: &Self::Credential,
+        preparation: &sdk::Preparation<'_>,
+    ) -> Result<Option<c::PayloadRef>> {
+        let mut host = self.host.borrow_mut();
+        let profile = host.descriptor(
+            credential,
+            preparation.identity,
+            &preparation.operation.key.profile,
+        )?;
+        check_registered(&profile, preparation.operation)?;
+        host.prepare_data_once(credential, preparation)
+    }
+    fn remember_prepared(
+        &mut self,
+        credential: &Self::Credential,
+        history: &sdk::RequestHistory,
+    ) -> Result<()> {
+        let mut host = self.host.borrow_mut();
+        let a = access(&mut *host, credential, &self.fence)?;
+        if history.route.grid != a.registry.grid
+            || history.route.authority_epoch != a.registry.authority_epoch
+            || history.task.key.domain != history.route.domain
+            || history.registration.as_ref().is_none_or(|r| {
+                r.registry_revision != a.registry.registry_revision
+                    || r.policy_digest != a.policy_digest
+            })
+        {
+            return Err(Error::Stale);
+        }
+        let private = host.private_preimages(credential, history, sdk::ConsumerPurpose::Prepare)?;
+        let binding = Binding::from_history(history, private)?;
+        check_live(&mut *host, credential, &a, &binding)?;
+        let fresh = access(&mut *host, credential, &self.fence)?;
+        if !a.same_scope(&fresh) {
+            return Err(Error::Stale);
+        }
+        // Store through the original generic durable intent; the slot merely
+        // transfers the checked private binding to this one synchronous call.
+        if self.prepared.borrow().is_some() {
+            return Err(Error::Conflict);
+        }
+        host.remember_prepared(credential, history)?;
+        *self.prepared.borrow_mut() = Some(binding);
+        Ok(())
+    }
+    fn request_history(
+        &mut self,
+        credential: &Self::Credential,
+        route: &sdk::ConsumerRoute,
+        task: &c::TaskRequest,
+        purpose: sdk::ConsumerPurpose,
+    ) -> Result<sdk::RequestHistory> {
+        self.check(task, None)?;
+        self.host
+            .borrow_mut()
+            .request_history(credential, route, task, purpose)
+    }
+    fn begin_submit(
+        &mut self,
+        credential: &Self::Credential,
+        history: &sdk::RequestHistory,
+        offer: &c::Offer,
+    ) -> Result<()> {
+        self.revalidate(&history.task)?;
+        self.host
+            .borrow_mut()
+            .begin_submit(credential, history, offer)
+    }
+    fn begin_cancel(
+        &mut self,
+        credential: &Self::Credential,
+        history: &sdk::RequestHistory,
+    ) -> Result<()> {
+        self.revalidate(&history.task)?;
+        self.host.borrow_mut().begin_cancel(credential, history)
+    }
+}
+impl<H: ResultHost> sdk::PublicationAuthority for Authority<H> {
+    fn read_published(
+        &mut self,
+        credential: &Self::Credential,
+        history: &sdk::RequestHistory,
+        expected: &c::LeaseCorrelation,
+        max_bytes: usize,
+    ) -> Result<Option<sdk::PublicationReadback>> {
+        self.revalidate(&history.task)?;
+        self.host
+            .borrow_mut()
+            .read_published(credential, history, expected, max_bytes)
     }
 }
 
@@ -292,60 +612,48 @@ impl<H: AiHost, T> Transport<H, T> {
     ) -> Result<R> {
         let active = self.active.borrow();
         let call = active.as_ref().ok_or(Error::Unauthorized)?;
-        if call.task.task != *task {
+        if call.task != *task {
             return Err(Error::Correlation);
         }
-        if !call.allow_new
-            && matches!(
-                effect,
-                TaskEffect::Propose | TaskEffect::Admit(_) | TaskEffect::Dispatch
-            )
-        {
-            return Err(Error::Uncertain);
-        }
         let mut host = self.host.borrow_mut();
-        let a = access(&mut *host, &call.credential, &self.fence)?;
-        if a.identity.owner != call.identity.owner || a.identity.session != call.identity.session {
+        let (registry, identity, private) = if effect.execution() {
+            let binding = call.binding.as_ref().ok_or(Error::Unauthorized)?;
+            let a = access(&mut *host, &call.credential, &self.fence)?;
+            if Some(a.scope.commitment) != call.scope || !same_identity(&a.identity, &call.identity)
+            {
+                return Err(Error::Unauthorized);
+            }
+            check_live(&mut *host, &call.credential, &a, binding)?;
+            (a.registry, a.identity, Some(binding.private()))
+        } else {
+            let (registry, identity) = authenticated(&mut *host, &call.credential, &self.fence)?;
+            (registry, identity, None)
+        };
+        if !same_identity(&identity, &call.identity) {
             return Err(Error::Unauthorized);
         }
         grant.validate()?;
         let context = &grant.body.context;
-        a.registry.policy.permits_credential(context)?;
-        context.validity.live(
-            a.registry.now_ms,
-            a.registry.policy.freshness.issuance_skew_ms,
-        )?;
+        registry.policy.permits_credential(context)?;
+        context
+            .validity
+            .live(registry.now_ms, registry.policy.freshness.issuance_skew_ms)?;
         if grant.body.key != task.key
             || grant.body.requirement_digest != task.semantic_digest()?
-            || grant.body.session != a.identity.session
+            || grant.body.session != identity.session
             || context.purpose != c::Purpose::OwnerGrant
             || context.audience != c::Audience::Grid
-            || context.audience_id != a.registry.grid
-            || context.validity.expires_ms > a.identity.expires_ms
+            || context.audience_id != registry.grid
+            || context.validity.expires_ms > identity.expires_ms
         {
             return Err(Error::Correlation);
         }
-        if effect.execution() {
-            if !a.permits(&task.requirement.profile) || a.scope.commitment != call.scope {
-                return Err(Error::Unauthorized);
-            }
-            task.requirement.window.live(a.registry.now_ms, 0)?;
-            a.registry
-                .policy
-                .permits_task(task, &call.task.profile.identity()?)?;
-            // Bind current registry and exact private descriptor, never use a
-            // cached catalogue as authority.
-            if !a.registry.profiles.contains(&call.task.profile.identity()?) {
-                return Err(Error::Unavailable);
-            }
-            call.task.parameters.bind(task, &call.task.profile)?;
-            host.preflight(&call.credential, &a.identity, call.private())?;
-        }
         let mut invoked = false;
-        let r = host.with_task_access(
+        let result = host.with_task_access(
             &call.credential,
-            &a.identity,
-            call.private(),
+            &identity,
+            task,
+            private,
             grant,
             effect,
             || {
@@ -354,12 +662,16 @@ impl<H: AiHost, T> Transport<H, T> {
             },
         );
         if !invoked {
-            return r.and(Err(Error::Unauthorized));
+            return result.and(Err(if effect.mutates() {
+                Error::Uncertain
+            } else {
+                Error::Unauthorized
+            }));
         }
         if effect.mutates() {
-            r.map_err(|_| Error::Uncertain)
+            result.map_err(|_| Error::Uncertain)
         } else {
-            r
+            result
         }
     }
 }
@@ -381,9 +693,10 @@ impl<H: AiHost, T: sdk::GridTransport> sdk::GridTransport for Transport<H, T> {
         task: &c::TaskRequest,
         grant: &c::SignedOwnerGrant,
         context: c::CredentialContext,
+        selected_offer: &c::Offer,
     ) -> Result<c::Admission> {
-        self.gate(task, grant, TaskEffect::Propose, |t| {
-            t.propose(task, grant, context)
+        self.gate(task, grant, TaskEffect::Propose(selected_offer), |t| {
+            t.propose(task, grant, context, selected_offer)
         })
     }
     fn entry(
@@ -391,21 +704,17 @@ impl<H: AiHost, T: sdk::GridTransport> sdk::GridTransport for Transport<H, T> {
         task: &c::TaskRequest,
         grant: &c::SignedOwnerGrant,
     ) -> Result<Option<c::JournalEntry>> {
-        let effect = if self.active.borrow().as_ref().is_some_and(|a| a.execution) {
-            TaskEffect::Entry
-        } else {
-            TaskEffect::Status
+        let purpose = self
+            .active
+            .borrow()
+            .as_ref()
+            .map(|a| a.purpose)
+            .ok_or(Error::Unauthorized)?;
+        let effect = match purpose {
+            sdk::ConsumerPurpose::Submit => TaskEffect::Entry,
+            _ => return Err(Error::Unauthorized),
         };
         self.gate(task, grant, effect, |t| t.entry(task, grant))
-    }
-    fn consume_existing(
-        &mut self,
-        task: &c::TaskRequest,
-        grant: &c::SignedOwnerGrant,
-    ) -> Result<c::AdmissionOutcome> {
-        self.gate(task, grant, TaskEffect::ConsumeExisting, |t| {
-            t.consume_existing(task, grant)
-        })
     }
     fn admit(
         &mut self,
@@ -415,6 +724,15 @@ impl<H: AiHost, T: sdk::GridTransport> sdk::GridTransport for Transport<H, T> {
     ) -> Result<c::AdmissionOutcome> {
         self.gate(task, grant, TaskEffect::Admit(admission), |t| {
             t.admit(task, grant, admission)
+        })
+    }
+    fn confirm_once(
+        &mut self,
+        task: &c::TaskRequest,
+        grant: &c::SignedOwnerGrant,
+    ) -> Result<c::ConfirmationOutcome> {
+        self.gate(task, grant, TaskEffect::Confirm, |t| {
+            t.confirm_once(task, grant)
         })
     }
     fn dispatch_once(&mut self, task: &c::TaskRequest, grant: &c::SignedOwnerGrant) -> Result<()> {
@@ -427,19 +745,27 @@ impl<H: AiHost, T: sdk::GridTransport> sdk::GridTransport for Transport<H, T> {
     }
 }
 impl<H: AiHost, T: sdk::SettlementTransport> sdk::SettlementTransport for Transport<H, T> {
-    fn settlement(
+    fn read_owner(
         &mut self,
         task: &c::TaskRequest,
         grant: &c::SignedOwnerGrant,
-        expected: &c::LeaseCorrelation,
-    ) -> Result<Option<sdk::SettlementEvidence>> {
-        self.gate(task, grant, TaskEffect::Settlement, |t| {
-            t.settlement(task, grant, expected)
-        })
+    ) -> Result<Option<sdk::OwnerReadback>> {
+        let purpose = self
+            .active
+            .borrow()
+            .as_ref()
+            .map(|a| a.purpose)
+            .ok_or(Error::Unauthorized)?;
+        let effect = match purpose {
+            sdk::ConsumerPurpose::Status => TaskEffect::Status,
+            sdk::ConsumerPurpose::Result => TaskEffect::Result,
+            _ => return Err(Error::Unauthorized),
+        };
+        self.gate(task, grant, effect, |t| t.read_owner(task, grant))
     }
 }
 
-/// Public logical submission state, no worker or lease correlation disclosed.
+/// Minimal consumer projections; no private placement, proof, or grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmissionState {
     Dispatched,
@@ -451,33 +777,41 @@ pub enum SubmissionState {
 }
 pub struct Submission {
     pub state: SubmissionState,
-    correlation: Option<c::LeaseCorrelation>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettlementStatus {
+    pub evidence: c::EvidenceKind,
+    pub settled_ms: u64,
+    /// ACK commitment only, not proof of publication or read permission.
+    pub has_result_digest: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
     pub state: c::TaskState,
     pub revision: u64,
+    pub settlement: Option<SettlementStatus>,
+}
+pub struct TaskResult {
+    pub status: ai::ResultStatus,
+    pub outputs: Vec<ai::ResultOutput>,
 }
 
-/// Trusted result-read gate, not a public storage endpoint or publishing API.
-/// Must authenticate owner/session and authoritative receipt, correlate exact
-/// staged output refs, verify content, MIME, actual constraints, quota and
-/// protected credentials, authorize each returned ref at effect boundary.
-/// Receipt alone never grants access; no default implementation.
-pub trait ResultHost: AiHost {
-    fn with_result<R>(
+/// Additional authorized reads of the child output refs after SDK-verified
+/// publication. Host holds the real current historical read boundary through
+/// the callback and final disclosure, authenticates exact original refs,
+/// bounds allocation, verifies private content and enforces current scopes.
+/// The report itself is exclusively the SDK's verified publication bytes.
+pub trait ResultHost: AiHost + sdk::PublicationAuthority {
+    fn with_result_outputs<R>(
         &mut self,
         credential: &Self::Credential,
-        identity: &sdk::OwnerIdentity,
+        history: &sdk::RequestHistory,
         task: PrivateTask<'_>,
-        settlement: &sdk::SettlementView,
-        operation: impl FnOnce(&[u8], &mut dyn ResultContentGate) -> Result<R>,
+        published: &sdk::PublishedResult,
+        operation: impl FnOnce(&mut dyn ResultContentGate) -> Result<R>,
     ) -> Result<R>;
 }
 pub trait ResultContentGate {
-    /// Read exact private output ref under serialized owner+receipt authority;
-    /// check bounds before allocation; validate real content/MIME/constraints,
-    /// quota and private data policy, never publish or mutate.
     fn read_verified(
         &mut self,
         index: usize,
@@ -485,26 +819,28 @@ pub trait ResultContentGate {
         spec: &ai::OutputSpec,
     ) -> Result<Vec<u8>>;
 }
-pub struct TaskResult {
-    pub status: ai::ResultStatus,
-    pub outputs: Vec<ai::ResultOutput>,
-}
 
-/// SDK owns journal, holds, dispatch and settlement; this wrapper owns AI
-/// preflight and presentation. Serialized by &mut self, no hidden retries.
+/// One generic ConsumerSession owns handles, offers, durable intent calls,
+/// execution and historical readback. AI adds metadata and domain validation;
+/// never a second execution path or semantic selection.
 pub struct AiArchitect<H: AiHost, T: sdk::GridTransport> {
     host: Shared<H>,
     active: Calls<H::Credential>,
-    sdk: sdk::Architect<Authority<H>, Transport<H, T>>,
+    sdk: sdk::ConsumerSession<Authority<H>, Transport<H, T>>,
     catalogue: Catalogue,
     fence: Rc<RefCell<ViewFence>>,
-    uncertain: BTreeSet<c::Digest>,
+    prepared: PreparedSlot,
 }
 impl<H: AiHost, T: sdk::GridTransport> AiArchitect<H, T>
 where
     H::Credential: Clone,
 {
-    pub fn new(mut host: H, transport: T) -> Result<Self> {
+    pub fn new(
+        mut host: H,
+        transport: T,
+        service: c::ServiceId,
+        audience: c::ServiceId,
+    ) -> Result<Self> {
         let fence = Rc::new(RefCell::new(ViewFence::default()));
         let registry = checked_registry(&mut host, &fence)?;
         if registry.grid != transport.service() {
@@ -512,11 +848,13 @@ where
         }
         let host = Rc::new(RefCell::new(host));
         let active = Rc::new(RefCell::new(None));
-        let sdk = sdk::Architect::new(
+        let prepared = Rc::new(RefCell::new(None));
+        let architect = sdk::Architect::new(
             Authority {
                 host: host.clone(),
                 active: active.clone(),
                 fence: fence.clone(),
+                prepared: prepared.clone(),
             },
             Transport {
                 host: host.clone(),
@@ -525,15 +863,17 @@ where
                 fence: fence.clone(),
             },
         )?;
+        let sdk = sdk::ConsumerSession::new(architect, service, audience)?;
         Ok(Self {
             host,
             active,
             sdk,
             catalogue: Catalogue::with_fence(fence.clone()),
             fence,
-            uncertain: BTreeSet::new(),
+            prepared,
         })
     }
+    /// AI metadata only; executable operations use the generic catalogue.
     pub fn search(
         &mut self,
         credential: &H::Credential,
@@ -551,209 +891,148 @@ where
         self.catalogue
             .resume(&mut *self.host.borrow_mut(), credential, cursor)
     }
-    fn access(&self, credential: &H::Credential) -> Result<Access> {
-        access(&mut *self.host.borrow_mut(), credential, &self.fence)
-    }
-    fn check_private(
-        &self,
-        credential: &H::Credential,
-        a: &Access,
-        task: &PreparedTask,
-    ) -> Result<()> {
-        if task.task.key.owner != a.identity.owner
-            || !a.permits(&task.task.requirement.profile)
-            || !a.registry.profiles.contains(&task.profile.identity()?)
-        {
-            return Err(Error::Unauthorized);
-        }
-        a.registry
-            .policy
-            .permits_task(&task.task, &task.profile.identity()?)?;
-        task.task.requirement.window.live(a.registry.now_ms, 0)?;
-        task.parameters.bind(&task.task, &task.profile)?;
-        self.host
-            .borrow_mut()
-            .preflight(credential, &a.identity, task.private())
-    }
-    pub fn prepare(&mut self, credential: &H::Credential, choice: Choice) -> Result<PreparedTask> {
-        if choice.parameters.len() > ai::MAX_TASK_PARAMETERS_BYTES {
-            return Err(Error::Limit);
-        }
-        let a = self.access(credential)?;
-        if !a.permits(&choice.requirement.profile) {
-            return Err(Error::Unauthorized);
-        }
-        let profile = self.host.borrow_mut().descriptor(
-            credential,
-            &a.identity,
-            &choice.requirement.profile,
-        )?;
-        let task = self
-            .sdk
-            .prepare(credential, choice.request, choice.requirement)?;
-        let parameters = ai::TaskParameters::decode_bound(&choice.parameters, &task, &profile)?;
-        let prepared = PreparedTask {
-            task,
-            profile,
-            parameters,
-            history_only: false,
-        };
-        let current = self.access(credential)?;
-        if !a.same_scope(&current) {
-            return Err(Error::Stale);
-        }
-        self.check_private(credential, &current, &prepared)?;
-        Ok(prepared)
-    }
-    /// Restore an immutable owner-bound historical handle only. Even when
-    /// the journal is empty, this does not authorize submission/discovery.
-    pub fn restore(
+    pub fn operations(
         &mut self,
         credential: &H::Credential,
-        request: c::RequestId,
+        request: sdk::PageRequest,
+    ) -> Result<sdk::OperationPage> {
+        self.sdk.operations(credential, request)
+    }
+    pub fn discard_operations(
+        &mut self,
+        credential: &H::Credential,
+        handles: &[sdk::Handle],
+    ) -> Result<()> {
+        self.sdk.discard_operations(credential, handles)
+    }
+    pub fn prepare(
+        &mut self,
+        credential: &H::Credential,
+        args: sdk::PrepareArgs,
     ) -> Result<PreparedTask> {
-        let a = self.access(credential)?;
-        let restored = self
-            .host
-            .borrow_mut()
-            .restore_task(credential, &a.identity, request)?;
-        if restored.request.key.owner != a.identity.owner
-            || restored.request.key.request != request
-            || restored.request.key.domain.0 .0 != ai::DOMAIN
-        {
-            return Err(Error::Unauthorized);
+        if self.prepared.borrow().is_some() || self.active.borrow().is_some() {
+            return Err(Error::Conflict);
         }
-        let parameters = ai::TaskParameters::decode_bound(
-            &restored.parameters,
-            &restored.request,
-            &restored.profile,
-        )?;
-        let current = self.access(credential)?;
-        if !a.same_scope(&current) {
-            return Err(Error::Stale);
+        let view = self.sdk.prepare(credential, args);
+        let binding = self.prepared.borrow_mut().take();
+        let view = view?;
+        let binding = binding.ok_or(Error::Uncertain)?;
+        if view.task != binding.task {
+            return Err(Error::Uncertain);
         }
         Ok(PreparedTask {
-            task: restored.request,
-            profile: restored.profile,
-            parameters,
-            history_only: true,
+            binding,
+            handle: view.handle,
         })
     }
-    fn begin(
+    fn begin_live(
         &self,
         credential: &H::Credential,
         task: &PreparedTask,
-        execution: bool,
+        purpose: sdk::ConsumerPurpose,
     ) -> Result<Clear<H::Credential>> {
-        // Reject historical handles before preflight, auth/signing or Grid I/O.
-        // In particular, do not consume Existing or attempt a new proposal.
-        if execution {
-            task.require_execution()?;
-        }
-        let a = self.access(credential)?;
-        if a.identity.owner != task.task.key.owner {
-            return Err(Error::Unauthorized);
-        }
-        if execution {
-            self.check_private(credential, &a, task)?;
-        }
+        let mut host = self.host.borrow_mut();
+        let a = access(&mut *host, credential, &self.fence)?;
+        check_live(&mut *host, credential, &a, &task.binding)?;
         if self.active.borrow().is_some() {
             return Err(Error::Conflict);
         }
         *self.active.borrow_mut() = Some(Active {
             credential: credential.clone(),
             identity: a.identity,
-            scope: a.scope.commitment,
-            execution,
-            allow_new: !task.history_only && !self.uncertain.contains(&c::digest(&task.task.key)?),
-            task: task.duplicate(),
+            purpose,
+            scope: Some(a.scope.commitment),
+            task: task.binding.task.clone(),
+            binding: Some(task.binding.clone()),
+            result_window: RefCell::new(None),
         });
         Ok(Clear(self.active.clone()))
     }
-    /// Exact read-only Grid query; no lease or capacity guarantee.
-    pub fn discover_exact(
+    fn begin_history(
+        &self,
+        credential: &H::Credential,
+        task: &c::TaskRequest,
+        purpose: sdk::ConsumerPurpose,
+    ) -> Result<Clear<H::Credential>> {
+        task.validate()?;
+        let (_, identity) = authenticated(&mut *self.host.borrow_mut(), credential, &self.fence)?;
+        if task.key.owner != identity.owner || task.key.domain.0 .0 != ai::DOMAIN {
+            return Err(Error::Unauthorized);
+        }
+        if self.active.borrow().is_some() {
+            return Err(Error::Conflict);
+        }
+        *self.active.borrow_mut() = Some(Active {
+            credential: credential.clone(),
+            identity,
+            purpose,
+            scope: None,
+            task: task.clone(),
+            binding: None,
+            result_window: RefCell::new(None),
+        });
+        Ok(Clear(self.active.clone()))
+    }
+    pub fn offers(
         &mut self,
         credential: &H::Credential,
         task: &PreparedTask,
-    ) -> Result<bool> {
-        let _guard = self.begin(credential, task, true)?;
-        Ok(!self.sdk.discover(credential, &task.task)?.is_empty())
+    ) -> Result<Vec<sdk::OfferView>> {
+        let _guard = self.begin_live(credential, task, sdk::ConsumerPurpose::Offers)?;
+        self.sdk.offers(credential, task.handle)
     }
     pub fn submit(
         &mut self,
         credential: &H::Credential,
         task: &PreparedTask,
+        selected: sdk::Handle,
     ) -> Result<Submission> {
-        let _guard = self.begin(credential, task, true)?;
-        let key = c::digest(&task.task.key)?;
-        if self.uncertain.len() >= MAX_UNCERTAIN_KEYS && !self.uncertain.contains(&key) {
-            return Err(Error::Limit);
-        }
-        let s = match self.sdk.submit(credential, &task.task) {
-            Ok(s) => s,
-            Err(Error::Uncertain) => {
-                self.uncertain.insert(key);
-                return Err(Error::Uncertain);
-            }
-            Err(e) => return Err(e),
+        let _guard = self.begin_live(credential, task, sdk::ConsumerPurpose::Submit)?;
+        let state = match self.sdk.submit(credential, task.handle, selected)? {
+            sdk::Submission::Dispatched(_) => SubmissionState::Dispatched,
+            sdk::Submission::Existing => SubmissionState::Existing,
+            sdk::Submission::Conflict => SubmissionState::Conflict,
+            sdk::Submission::CredentialReplay => SubmissionState::CredentialReplay,
+            sdk::Submission::Denied => SubmissionState::Denied,
+            sdk::Submission::Uncertain(_) => SubmissionState::Unknown,
         };
-        if matches!(s, sdk::Submission::Uncertain(_)) {
-            self.uncertain.insert(key);
-        }
-        let (state, correlation) = match s {
-            sdk::Submission::Dispatched(c) => (SubmissionState::Dispatched, Some(c)),
-            sdk::Submission::Existing => (SubmissionState::Existing, None),
-            sdk::Submission::Conflict => (SubmissionState::Conflict, None),
-            sdk::Submission::CredentialReplay => (SubmissionState::CredentialReplay, None),
-            sdk::Submission::Denied => (SubmissionState::Denied, None),
-            sdk::Submission::Uncertain(c) => (SubmissionState::Unknown, c),
-        };
-        Ok(Submission { state, correlation })
+        Ok(Submission { state })
     }
-    pub fn status(
-        &mut self,
-        credential: &H::Credential,
-        task: &PreparedTask,
-    ) -> Result<Option<Status>> {
-        let _guard = self.begin(credential, task, false)?;
-        Ok(self.sdk.status(credential, &task.task)?.map(|e| Status {
-            state: e.state,
-            revision: e.revision,
-        }))
+    /// Explicit fresh cancel authority, independent of the original read
+    /// session. No stop proof, automatic cancel or new admission.
+    pub fn cancel(&mut self, credential: &H::Credential, original: &c::TaskRequest) -> Result<()> {
+        let _guard = self.begin_history(credential, original, sdk::ConsumerPurpose::Cancel)?;
+        self.sdk.cancel(credential, original)
     }
-    pub fn cancel(&mut self, credential: &H::Credential, task: &PreparedTask) -> Result<()> {
-        let _guard = self.begin(credential, task, false)?;
-        self.sdk.cancel(credential, &task.task)
-    }
-}
-/// Positive settlement evidence from the authenticated SDK transport.
-/// None/Unavailable/Uncertain never implies release.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SettlementStatus {
-    pub evidence: c::EvidenceKind,
-    pub settled_ms: u64,
-    pub has_result: bool,
 }
 impl<H: AiHost, T: sdk::SettlementTransport> AiArchitect<H, T>
 where
     H::Credential: Clone,
 {
-    pub fn settlement_status(
+    fn read_status(
         &mut self,
         credential: &H::Credential,
-        task: &PreparedTask,
-        submission: &Submission,
-    ) -> Result<Option<SettlementStatus>> {
-        let _guard = self.begin(credential, task, false)?;
-        let expected = submission.correlation.as_ref().ok_or(Error::Uncertain)?;
-        Ok(self
-            .sdk
-            .settlement(credential, &task.task, expected)?
-            .map(|s| SettlementStatus {
-                evidence: s.receipt.evidence,
-                settled_ms: s.receipt.settled_ms,
-                has_result: s.result_digest.is_some(),
-            }))
+        original: &c::TaskRequest,
+    ) -> Result<Option<sdk::HistoricalStatus>> {
+        let _guard = self.begin_history(credential, original, sdk::ConsumerPurpose::Status)?;
+        self.sdk.status(credential, original)
+    }
+    /// Status and settlement independently of the ephemeral preparation,
+    /// submission response, current profile, or publication.
+    pub fn status(
+        &mut self,
+        credential: &H::Credential,
+        original: &c::TaskRequest,
+    ) -> Result<Option<Status>> {
+        Ok(self.read_status(credential, original)?.map(|s| Status {
+            state: s.entry.state,
+            revision: s.entry.revision,
+            settlement: s.settlement.map(|e| SettlementStatus {
+                evidence: e.evidence,
+                settled_ms: e.settled_ms,
+                has_result_digest: e.has_result_digest,
+            }),
+        }))
     }
 }
 impl<H: ResultHost, T: sdk::SettlementTransport> AiArchitect<H, T>
@@ -763,58 +1042,74 @@ where
     pub fn result(
         &mut self,
         credential: &H::Credential,
-        task: &PreparedTask,
-        submission: &Submission,
+        original: &c::TaskRequest,
     ) -> Result<Option<TaskResult>> {
-        let _guard = self.begin(credential, task, false)?;
-        let expected = submission.correlation.as_ref().ok_or(Error::Uncertain)?;
-        let Some(settlement) = self.sdk.settlement(credential, &task.task, expected)? else {
+        // Correlation comes from the original authenticated atomic read,
+        // including after lost submission ACK. Never derive a new hold.
+        let Some(status) = self.read_status(credential, original)? else {
             return Ok(None);
         };
-        let Some(digest) = settlement.result_digest else {
+        if !matches!(
+            status.entry.state,
+            c::TaskState::Completed | c::TaskState::Partial
+        ) || original.requirement.result_target.is_none()
+        {
+            return Ok(None);
+        }
+        let expected = status.correlation.ok_or(Error::Uncertain)?;
+        let _guard = self.begin_history(credential, original, sdk::ConsumerPurpose::Result)?;
+        let read = self.sdk.result(credential, original, &expected)?;
+        if let Some(e) = read.publication_error {
+            return Err(e);
+        }
+        let Some(published) = read.publication else {
             return Ok(None);
         };
-        let state = self
-            .sdk
-            .status(credential, &task.task)?
-            .ok_or(Error::Uncertain)?
-            .state;
-        let expected_status = match state {
-            c::TaskState::Completed => ai::ResultStatus::Completed,
-            c::TaskState::Partial => ai::ResultStatus::Partial,
-            _ => return Err(Error::Correlation),
+        let proof = read.settlement.ok_or(Error::Uncertain)?.proof;
+        let c::ControlBody::TerminalAck(ack) = &proof.signed().message.body else {
+            return Err(Error::Correlation);
         };
-        let a = self.access(credential)?;
-        if a.identity.owner != task.task.key.owner
-            || !self
-                .active
-                .borrow()
-                .as_ref()
-                .is_some_and(|c| c.identity.session == a.identity.session)
+        let route = self.sdk.route().clone();
+        let mut host = self.host.borrow_mut();
+        let active = self.active.borrow();
+        let call = active.as_ref().ok_or(Error::Unauthorized)?;
+        let identity = self.revalidate_result_access(&mut *host, credential, &route, call)?;
+        let history =
+            host.request_history(credential, &route, original, sdk::ConsumerPurpose::Result)?;
+        if history.route != route
+            || history.task != *original
+            || history.original_session != identity.session
         {
             return Err(Error::Unauthorized);
         }
-        let mut invoked = false;
-        let r = self.host.borrow_mut().with_result(
+        let registered = history.registration.as_ref().ok_or(Error::Unavailable)?;
+        if registered.registry_revision != expected.placement.registry_rev
+            || registered.registered.profile.manifest_digest != expected.placement.manifest_digest
+        {
+            return Err(Error::Correlation);
+        }
+        let private = host.private_preimages(credential, &history, sdk::ConsumerPurpose::Result)?;
+        let binding = Binding::from_history(&history, private)?;
+        if published.bytes.len() > ai::MAX_FRAME_BYTES {
+            return Err(Error::Limit);
+        }
+        let report: ai::ResultReport = ai::decode(&published.bytes)?;
+        report.bind_success_ack(ack, original, &binding.profile, &binding.parameters)?;
+        // The history/preimage callbacks can consume or revoke the read
+        // authority. Revalidate before entering the serialized child gate.
+        self.revalidate_result_access(&mut *host, credential, &route, call)?;
+        let mut validated = false;
+        let result = host.with_result_outputs(
             credential,
-            &a.identity,
-            task.private(),
-            &settlement,
-            |bytes, gate| {
-                invoked = true;
-                if bytes.len() > ai::MAX_FRAME_BYTES || ai::content_digest(bytes) != digest {
-                    return Err(Error::Correlation);
-                }
-                let report: ai::ResultReport = ai::decode(bytes)?;
-                report.bind(&task.task, &task.profile, &task.parameters)?;
-                if report.status != expected_status {
-                    return Err(Error::Correlation);
-                }
+            &history,
+            binding.private(),
+            &published,
+            |gate| {
                 for (i, (output, spec)) in report
                     .outputs
                     .0
                     .iter()
-                    .zip(&task.parameters.outputs.0)
+                    .zip(&binding.parameters.outputs.0)
                     .enumerate()
                 {
                     if output.payload.bytes > sdk::MAX_BUFFERED_BYTES as u64 {
@@ -823,15 +1118,50 @@ where
                     let content = gate.read_verified(i, output, spec)?;
                     output.verify_bytes(&content)?;
                 }
-                Ok(Some(TaskResult {
+                validated = true;
+                Ok(TaskResult {
                     status: report.status,
                     outputs: report.outputs.0,
-                }))
+                })
             },
         );
-        if !invoked {
-            return r.and(Err(Error::Unauthorized));
+        if !validated {
+            return result.and(Err(Error::Unauthorized));
         }
-        r
+        let result = result?;
+        // Last callback before disclosure; use the same original window
+        // as the SDK lookup and pre-child checks, never a renewed deadline.
+        self.revalidate_result_access(&mut *host, credential, &route, call)?;
+        Ok(Some(result))
+    }
+
+    fn revalidate_result_access(
+        &self,
+        host: &mut H,
+        credential: &H::Credential,
+        route: &sdk::ConsumerRoute,
+        call: &Active<H::Credential>,
+    ) -> Result<sdk::OwnerIdentity> {
+        // SDK result must already have established the original window.
+        // Never manufacture a fresh one after the publication lookup.
+        if call.result_window.borrow().is_none() {
+            return Err(Error::Unauthorized);
+        }
+        let (_, identity) = authenticated(host, credential, &self.fence)?;
+        if !same_identity(&identity, &call.identity) {
+            return Err(Error::Unauthorized);
+        }
+        // As in SDK ClockTracker, sample the registry again after the
+        // authentication callback and validate the host's final edge sample.
+        let registry = checked_registry(host, &self.fence)?;
+        let access = host.consumer_access(
+            credential,
+            route,
+            &registry,
+            &identity,
+            sdk::ConsumerPurpose::Result,
+        )?;
+        call.check_result_access(route, &registry, &identity, &access)?;
+        Ok(identity)
     }
 }

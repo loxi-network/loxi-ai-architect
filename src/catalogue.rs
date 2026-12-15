@@ -8,6 +8,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 pub const MAX_WORKERS: usize = 1024;
@@ -36,6 +37,10 @@ pub struct WorkerRecord {
     pub announcement: c::WorkerAnnouncement,
     pub observation: c::GridObservation,
     pub models: Vec<ModelDeclaration>,
+    /// Exact profiles/manifest preimages authenticated by the existing host
+    /// against this worker's registered execution authorizations. A model
+    /// declaration without such a binding is unresolved, never an offer.
+    pub registered: Vec<RegisteredProfile>,
     /// Historic single logical slot per worker, None = unknown.
     pub slots_total: Option<u32>,
 }
@@ -57,6 +62,8 @@ pub struct CursorClaims<'a> {
     pub identity: &'a sdk::OwnerIdentity,
     pub policy_digest: Digest,
     pub grid: c::ServiceId,
+    pub authority_epoch: u64,
+    pub registry_revision: u64,
     pub expires_ms: u64,
 }
 
@@ -108,6 +115,9 @@ pub(crate) struct Access {
     pub scope: CatalogueScope,
     pub policy_digest: Digest,
     pub deadline: u64,
+    // Process-local monotonic anchor sampled before any host callback.
+    // Never serialized, restored, or supplied by the consumer.
+    sampled_at: Instant,
 }
 pub(crate) fn checked_registry<H: CatalogueHost>(
     host: &mut H,
@@ -139,6 +149,7 @@ pub(crate) fn access<H: CatalogueHost>(
     credential: &H::Credential,
     fence: &RefCell<ViewFence>,
 ) -> Result<Access> {
+    let sampled_at = Instant::now();
     let registry = checked_registry(host, fence)?;
     let identity = host.authenticate(credential)?;
     identity.owner.validate()?;
@@ -164,7 +175,7 @@ pub(crate) fn access<H: CatalogueHost>(
         if !registry
             .profiles
             .iter()
-            .any(|p| p.reference().is_ok_and(|x| x == *r))
+            .any(|p| p.profile.reference().is_ok_and(|x| x == *r))
         {
             return Err(Error::Unauthorized);
         }
@@ -181,6 +192,7 @@ pub(crate) fn access<H: CatalogueHost>(
         scope,
         policy_digest,
         deadline,
+        sampled_at,
     })
 }
 impl Access {
@@ -193,47 +205,79 @@ impl Access {
             && self.scope.commitment == other.scope.commitment
             && self.scope.profiles == other.scope.profiles
             && self.registry.grid == other.registry.grid
+            && self.registry.authority_epoch == other.registry.authority_epoch
+            && self.registry.registry_revision == other.registry.registry_revision
             && self.policy_digest == other.policy_digest
     }
 }
 
+struct RegistryFence {
+    grid: c::ServiceId,
+    authority: c::AuthorityId,
+    authority_epoch: u64,
+    registry_revision: u64,
+    now_ms: u64,
+    watermark: u64,
+    generation: u64,
+    policy_digest: Digest,
+    profile_identities: BTreeSet<Digest>,
+    revocation_staleness_ms: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct ViewFence {
-    last: Option<(c::ServiceId, c::AuthorityId, u64, u64, u64, Digest)>,
+    last: Option<RegistryFence>,
     blocked_until: u64,
 }
 impl ViewFence {
     fn close(&mut self) {
-        if let Some((_, _, now, watermark, _, _)) = self.last {
-            self.blocked_until = self.blocked_until.max(now).max(watermark.saturating_add(1));
+        if let Some(last) = &self.last {
+            self.blocked_until = self
+                .blocked_until
+                .max(last.now_ms)
+                .max(last.watermark.saturating_add(1));
         }
     }
     fn check(&mut self, r: &sdk::DomainRegistry) -> Result<()> {
         let policy_digest = c::digest(&r.policy)?;
-        if self
-            .last
-            .is_some_and(|(grid, authority, now, watermark, generation, policy)| {
-                r.grid != grid
-                    || r.policy.authority != authority
-                    || r.now_ms < now
-                    || r.confirmed_through_ms < watermark
-                    || r.policy.generation < generation
-                    || (r.policy.generation == generation && policy_digest != policy)
-            })
-            || r.confirmed_through_ms < self.blocked_until
+        // The validated profile identity commits the exact manifest. Order
+        // of the registry rows is irrelevant, but membership is not.
+        let profile_identities = r
+            .profiles
+            .iter()
+            .map(|p| p.profile.reference().map(|r| r.identity))
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        if self.last.as_ref().is_some_and(|last| {
+            r.grid != last.grid
+                || r.policy.authority != last.authority
+                || r.authority_epoch != last.authority_epoch
+                || r.registry_revision < last.registry_revision
+                || (r.registry_revision == last.registry_revision
+                    && (profile_identities != last.profile_identities
+                        || r.revocation.max_staleness_ms != last.revocation_staleness_ms
+                        || policy_digest != last.policy_digest))
+                || r.now_ms < last.now_ms
+                || r.confirmed_through_ms < last.watermark
+                || r.policy.generation < last.generation
+                || (r.policy.generation == last.generation && policy_digest != last.policy_digest)
+        }) || r.confirmed_through_ms < self.blocked_until
         {
             self.close();
             self.blocked_until = self.blocked_until.max(r.now_ms);
             return Err(Error::Stale);
         }
-        self.last = Some((
-            r.grid,
-            r.policy.authority,
-            r.now_ms,
-            r.confirmed_through_ms,
-            r.policy.generation,
+        self.last = Some(RegistryFence {
+            grid: r.grid,
+            authority: r.policy.authority,
+            authority_epoch: r.authority_epoch,
+            registry_revision: r.registry_revision,
+            now_ms: r.now_ms,
+            watermark: r.confirmed_through_ms,
+            generation: r.policy.generation,
             policy_digest,
-        ));
+            profile_identities,
+            revocation_staleness_ms: r.revocation.max_staleness_ms,
+        });
         self.blocked_until = 0;
         Ok(())
     }
@@ -244,11 +288,14 @@ struct Snapshot {
     scope: CatalogueScope,
     policy_digest: Digest,
     grid: c::ServiceId,
+    authority_epoch: u64,
+    registry_revision: u64,
     filter_digest: Digest,
     size: u16,
     pages: Vec<CataloguePage>,
     bytes: usize,
     expires_ms: u64,
+    monotonic_expiry: Instant,
 }
 impl Snapshot {
     fn claims(&self, page: &CataloguePage, offset: u32) -> CursorClaims<'_> {
@@ -261,6 +308,8 @@ impl Snapshot {
             identity: &self.owner,
             policy_digest: self.policy_digest,
             grid: self.grid,
+            authority_epoch: self.authority_epoch,
+            registry_revision: self.registry_revision,
             expires_ms: self.expires_ms,
         }
     }
@@ -271,8 +320,11 @@ impl Snapshot {
             && self.scope.profiles == a.scope.profiles
             && self.policy_digest == a.policy_digest
             && self.grid == a.registry.grid
+            && self.authority_epoch == a.registry.authority_epoch
+            && self.registry_revision == a.registry.registry_revision
             && a.registry.now_ms < self.expires_ms
             && self.expires_ms <= a.deadline
+            && Instant::now() < self.monotonic_expiry
     }
 }
 
@@ -307,8 +359,15 @@ impl Catalogue {
                 return Err(e);
             }
         };
-        self.snapshots
-            .retain(|_, s| s.expires_ms > a.registry.now_ms && s.policy_digest == a.policy_digest);
+        let now = Instant::now();
+        self.snapshots.retain(|_, s| {
+            s.expires_ms > a.registry.now_ms
+                && now < s.monotonic_expiry
+                && s.policy_digest == a.policy_digest
+                && s.grid == a.registry.grid
+                && s.authority_epoch == a.registry.authority_epoch
+                && s.registry_revision == a.registry.registry_revision
+        });
         Ok(a)
     }
 
@@ -399,16 +458,30 @@ impl Catalogue {
         {
             return Err(Error::Stale);
         }
+        // Anchor to the original sample, not to the end of source/signing
+        // callbacks. A frozen UTC clock cannot extend the local snapshot.
+        let monotonic_expiry = a
+            .sampled_at
+            .checked_add(Duration::from_millis(
+                expiry.checked_sub(now).ok_or(Error::Stale)?,
+            ))
+            .ok_or(Error::Limit)?;
+        if Instant::now() >= monotonic_expiry {
+            return Err(Error::Stale);
+        }
         let stored = Snapshot {
             owner: a.identity,
             scope: a.scope,
             policy_digest: a.policy_digest,
             grid: a.registry.grid,
+            authority_epoch: a.registry.authority_epoch,
+            registry_revision: a.registry.registry_revision,
             filter_digest: digest(filter)?,
             size: page_size,
             pages,
             bytes,
             expires_ms: expiry,
+            monotonic_expiry,
         };
         let first = stored.pages[0].clone();
         let next = Self::next_cursor(host, &stored, 0)?;
@@ -491,7 +564,7 @@ impl Catalogue {
 }
 
 struct Group {
-    profile: ProfileDescriptor,
+    profile: RegisteredProfile,
     providers: ProviderObservation,
     announced: u64,
     observed: u64,
@@ -550,13 +623,21 @@ fn project(
     for w in workers.into_values() {
         let o = &w.observation;
         if w.models.len() > MAX_DECLARATIONS
+            || w.registered.len() > MAX_DECLARATIONS
             || w.announcement.validate().is_err()
             || o.validate().is_err()
             || o.grid != a.registry.grid
+            || o.authority_epoch != a.registry.authority_epoch
+            || o.registry_rev != a.registry.registry_revision
+            || o.host != w.announcement.host
+            || o.connection != w.announcement.connection
+            || o.seq != w.announcement.seq
             || o.worker != w.announcement.worker
             || o.epoch != w.announcement.epoch
             || o.report != w.announcement.report
             || o.announcement_digest != c::digest(&w.announcement)?
+            || o.inventory_digest != w.announcement.inventory_digest
+            || o.snapshot_digest != w.announcement.snapshot_digest
             || !crate::nonzero(o.inventory_digest)
             || w.slots_total.is_some_and(|n| n != 1)
             || w.models.iter().any(|m| m.validate().is_err())
@@ -577,6 +658,7 @@ fn project(
         let expiry = a
             .deadline
             .min(o.authenticated_until_ms)
+            .min(o.revocation_until_ms)
             .min(o.observed_ms.saturating_add(MAX_CATALOGUE_TTL_MS))
             .min(o.reported_ms.saturating_add(MAX_DECLARATION_TTL_MS))
             .min(
@@ -612,38 +694,37 @@ fn project(
             coverage.rejected_workers += 1;
             continue;
         }
-        let mut eligible = Vec::new();
-        for model in declarations.into_values() {
-            let p = ProfileDescriptor { declaration: model };
-            let identity = match p.identity() {
-                Ok(v) => v,
-                Err(_) => {
-                    unresolved += 1;
-                    continue;
-                }
-            };
-            let r = identity.reference()?;
-            // Contradictory capability or profile claims cannot become offers.
-            if !w.announcement.declared_profiles.0.contains(&r.identity)
-                || !identity
-                    .capabilities
-                    .0
-                    .iter()
-                    .all(|cap| w.announcement.declared_capabilities.0.contains(cap))
-            {
-                invalid = true;
-                break;
+        let mut eligible = BTreeMap::new();
+        let mut matched = BTreeSet::new();
+        for p in w.registered {
+            let r = p.reference()?;
+            if p.profile.operation != Operation::Llm.qualified() {
+                // The current runtime implements LLM only; other declarations
+                // remain unresolved, not executable registrations.
+                continue;
             }
-            if !a.registry.profiles.contains(&identity) || !a.permits(&r) {
+            let selector = p
+                .descriptor
+                .declaration
+                .selector
+                .ok_or(Error::Correlation)?;
+            if declarations.get(&selector) != Some(&p.descriptor.declaration) {
+                return Err(Error::Correlation);
+            }
+            if !a.registry.profiles.iter().any(|registered| {
+                registered.profile == p.profile && registered.manifest == p.manifest
+            }) || !a.permits(&r)
+            {
                 // Host must not return unauthorized declarations; do not leak their coverage.
                 return Err(Error::Unauthorized);
             }
-            eligible.push((r.identity, p));
+            matched.insert(selector);
+            if eligible.insert(r.identity, p).is_some() {
+                return Err(Error::Correlation);
+            }
         }
-        if invalid {
-            coverage.rejected_workers += 1;
-            continue;
-        }
+        unresolved +=
+            u32::try_from(declarations.len() - matched.len()).map_err(|_| Error::Limit)?;
         coverage.accepted_workers += 1;
         coverage.unresolved_offers += unresolved;
         coverage.active_offers += unresolved + eligible.len() as u32;
@@ -672,11 +753,11 @@ fn project(
             g.expiry = g.expiry.min(expiry);
             let p = &mut g.providers;
             p.providers += 1;
-            match o.availability {
-                c::Availability::Idle => p.idle += 1,
-                c::Availability::Held => p.held += 1,
-                c::Availability::Unknown => p.unknown += 1,
-                _ => p.unavailable += 1,
+            match o.eligibility {
+                // A live Node observation is not an exact task offer or an
+                // idle/held slot count. Do not infer capacity from Eligible.
+                c::Eligibility::Eligible | c::Eligibility::Unknown => p.unknown += 1,
+                c::Eligibility::Quarantined | c::Eligibility::Offline => p.unavailable += 1,
             }
             p.slots_total = p.slots_total.zip(w.slots_total).map(|(a, b)| a + b);
             p.slots_available = if p.slots_total.is_some() && p.unknown == 0 {
@@ -751,4 +832,186 @@ fn project(
         entries.push(entry);
     }
     Ok((entries, coverage))
+}
+
+#[cfg(test)]
+#[path = "../contracts/fixtures/registration.rs"]
+mod registration_fixture;
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    fn registry() -> sdk::DomainRegistry {
+        let label = |field, value| Some(LabelField::commitment(field, value).unwrap());
+        let descriptor = ProfileDescriptor {
+            declaration: ModelDeclaration {
+                selector: label(LabelField::Selector, "fixture:qwen"),
+                artifact: Some(Digest([7; 32])),
+                version: label(LabelField::Version, "fixture"),
+                quantization: label(LabelField::Quantization, "Q4_K_M"),
+                runtime: label(LabelField::Runtime, "ollama"),
+                runtime_version: label(LabelField::RuntimeVersion, "fixture"),
+                context_tokens: Some(8192),
+                input_modalities: Some(List(vec![Modality::Text])),
+                output_modalities: Some(List(vec![Modality::Text])),
+                operations: Some(List(vec![Operation::Llm])),
+                ..Default::default()
+            },
+        };
+        let registered = registration_fixture::llm(&descriptor).unwrap();
+        let reference = registered.reference().unwrap();
+        let mut schemas = vec![TaskParameters::schema(), ResultReport::schema()];
+        schemas.sort();
+        let grid = c::ServiceId([9; 16]);
+        let authority = c::AuthorityId([1; 16]);
+        let r = sdk::DomainRegistry {
+            grid,
+            authority_epoch: 1,
+            registry_revision: 1,
+            policy: c::DomainPolicy {
+                domain: c::Name::new(DOMAIN).unwrap(),
+                authority,
+                generation: 1,
+                operations: List(vec![Operation::Llm.qualified()]),
+                profile_schemas: List(vec![reference.schema.clone()]),
+                profiles: List(vec![reference.identity]),
+                capabilities: registered.profile.capabilities.clone(),
+                payload_schemas: List(schemas),
+                keys: List(vec![c::KeyScope {
+                    issuer: authority,
+                    key: c::KeyId([2; 16]),
+                    algorithm: c::SignatureAlgorithm::Ed25519,
+                    audience: c::Audience::Grid,
+                    audience_id: grid,
+                    purpose: c::Purpose::OwnerGrant,
+                }]),
+                execution: c::ExecutionAcceptance {
+                    retry: c::RetryPolicy::Never,
+                    payment: c::PaymentPolicy::FreeOnly,
+                    duration: c::DurationAcceptance {
+                        max_execution_ms: None,
+                        allow_unbounded: true,
+                        max_estimate_ms: None,
+                        allow_unknown_estimate: true,
+                    },
+                    continuation: List(vec![c::ContinuationMode::OriginalProcessOnly]),
+                },
+                freshness: c::FreshnessPolicy {
+                    report_ttl_ms: 5000,
+                    heartbeat_ttl_ms: 1000,
+                    issuance_skew_ms: 0,
+                },
+            },
+            profiles: vec![sdk::DomainProfile {
+                profile: registered.profile,
+                manifest: registered.manifest,
+            }],
+            now_ms: 10_000,
+            confirmed_through_ms: 10_000,
+            revocation: c::RevocationFreshness {
+                max_staleness_ms: 1000,
+            },
+        };
+        r.validate().unwrap();
+        r
+    }
+
+    #[test]
+    fn registry_rejects_membership_change_without_revision() {
+        let mut r = registry();
+        let mut fence = ViewFence::default();
+        fence.check(&r).unwrap();
+        r.profiles.clear();
+        r.validate().unwrap();
+        assert!(matches!(fence.check(&r), Err(Error::Stale)));
+        // A newer revision needs a strictly fresh authenticated watermark.
+        r.registry_revision += 1;
+        assert!(matches!(fence.check(&r), Err(Error::Stale)));
+        r.now_ms += 1;
+        r.confirmed_through_ms += 1;
+        fence.check(&r).unwrap();
+    }
+
+    #[test]
+    fn registry_rejects_epoch_and_revision_regression() {
+        let mut r = registry();
+        let mut fence = ViewFence::default();
+        fence.check(&r).unwrap();
+        r.registry_revision += 1;
+        fence.check(&r).unwrap();
+        r.registry_revision -= 1;
+        assert!(matches!(fence.check(&r), Err(Error::Stale)));
+        let mut fence = ViewFence::default();
+        fence.check(&r).unwrap();
+        r.authority_epoch += 1;
+        assert!(matches!(fence.check(&r), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn registry_rejects_freshness_policy_change_without_revision() {
+        let mut r = registry();
+        let mut fence = ViewFence::default();
+        fence.check(&r).unwrap();
+        r.revocation.max_staleness_ms += 1;
+        assert!(matches!(fence.check(&r), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn snapshot_requires_original_scope_revision_and_both_clocks() {
+        let registry = registry();
+        let scope = CatalogueScope {
+            commitment: Digest([3; 32]),
+            profiles: vec![registry.profiles[0].profile.reference().unwrap()],
+            expires_ms: 10_900,
+        };
+        let identity = sdk::OwnerIdentity {
+            owner: c::Owner {
+                authority: registry.policy.authority,
+                kind: c::OwnerKind::Client,
+                subject: c::OwnerId([4; 16]),
+            },
+            session: Digest([5; 32]),
+            expires_ms: 10_900,
+        };
+        let mut a = Access {
+            policy_digest: c::digest(&registry.policy).unwrap(),
+            registry,
+            scope,
+            identity,
+            deadline: 10_900,
+            sampled_at: Instant::now(),
+        };
+        let mut s = Snapshot {
+            owner: a.identity.clone(),
+            scope: a.scope.clone(),
+            policy_digest: a.policy_digest,
+            grid: a.registry.grid,
+            authority_epoch: a.registry.authority_epoch,
+            registry_revision: a.registry.registry_revision,
+            filter_digest: Digest([6; 32]),
+            size: 1,
+            pages: vec![],
+            bytes: 0,
+            expires_ms: 10_800,
+            monotonic_expiry: Instant::now() + Duration::from_secs(60),
+        };
+        assert!(s.permits(&a));
+        a.registry.registry_revision += 1;
+        assert!(!s.permits(&a));
+        a.registry.registry_revision -= 1;
+        a.registry.authority_epoch += 1;
+        assert!(!s.permits(&a));
+        a.registry.authority_epoch -= 1;
+        a.identity.session = Digest([9; 32]);
+        assert!(!s.permits(&a));
+        a.identity.session = s.owner.session;
+        a.registry.now_ms = s.expires_ms;
+        assert!(!s.permits(&a));
+        a.registry.now_ms -= 1;
+        assert!(s.permits(&a));
+        // Deterministic monotonic expiry: no sleep or frozen UTC dependency.
+        s.monotonic_expiry = Instant::now();
+        assert!(!s.permits(&a));
+    }
 }
